@@ -1,0 +1,435 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>DocScanner Web - Scan KK & Dokumen</title>
+  <!-- Library jsPDF untuk export ke PDF -->
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js"></script>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; font-family: system-ui, -apple-system, sans-serif; }
+    body { background: #0f172a; color: #f8fafc; min-height: 100vh; display: flex; flex-direction: column; align-items: center; }
+
+    header {
+      width: 100%; padding: 14px 18px; background: #1e293b;
+      display: flex; justify-content: space-between; align-items: center;
+      border-bottom: 1px solid #334155;
+    }
+    header h1 { font-size: 1.1rem; font-weight: 700; }
+    #statusBadge {
+      font-size: 0.75rem; padding: 4px 10px; border-radius: 999px;
+      background: #f59e0b; color: #0f172a; font-weight: 600;
+    }
+    #statusBadge.ready { background: #10b981; color: #052e16; }
+
+    main { width: 100%; max-width: 540px; padding: 14px; flex: 1; display: flex; flex-direction: column; gap: 14px; }
+
+    /* Area Kamera */
+    .camera-wrapper {
+      position: relative; width: 100%; aspect-ratio: 3/4; background: #000;
+      border-radius: 14px; overflow: hidden; border: 2px solid #334155;
+    }
+    video, #overlayCanvas {
+      position: absolute; top: 0; left: 0; width: 100%; height: 100%; object-fit: cover;
+    }
+    #overlayCanvas { pointer-events: none; }
+
+    .hint-bar {
+      position: absolute; bottom: 10px; left: 50%; transform: translateX(-50%);
+      background: rgba(15, 23, 42, 0.75); padding: 6px 12px; border-radius: 999px;
+      font-size: 0.78rem; white-space: nowrap; backdrop-filter: blur(4px);
+    }
+
+    /* Area Hasil Scan */
+    #resultSection { display: none; flex-direction: column; gap: 12px; }
+    .result-box {
+      width: 100%; background: #020617; border-radius: 14px; padding: 10px;
+      border: 1px solid #334155; display: flex; justify-content: center;
+    }
+    #resultCanvas { max-width: 100%; max-height: 60vh; border-radius: 8px; }
+
+    /* Tombol & Kontrol */
+    .controls { display: flex; gap: 10px; flex-wrap: wrap; }
+    button, .file-btn {
+      flex: 1; padding: 12px 14px; border: none; border-radius: 10px;
+      font-size: 0.92rem; font-weight: 600; cursor: pointer; text-align: center;
+      transition: transform 0.1s, opacity 0.2s;
+    }
+    button:active { transform: scale(0.97); }
+    button:disabled { opacity: 0.5; cursor: not-allowed; }
+
+    .btn-primary { background: #3b82f6; color: #fff; }
+    .btn-success { background: #10b981; color: #052e16; }
+    .btn-danger  { background: #ef4444; color: #fff; }
+    .btn-secondary { background: #334155; color: #f8fafc; }
+
+    .filter-group { display: flex; gap: 8px; }
+    .filter-btn {
+      flex: 1; padding: 8px; font-size: 0.82rem; background: #1e293b;
+      color: #cbd5e1; border: 1px solid #334155; border-radius: 8px;
+    }
+    .filter-btn.active { background: #3b82f6; color: #fff; border-color: #3b82f6; }
+
+    input[type="file"] { display: none; }
+  </style>
+</head>
+<body>
+
+  <header>
+    <h1>📄 DocScanner Web</h1>
+    <span id="statusBadge">Memuat OpenCV...</span>
+  </header>
+
+  <main>
+    <!-- MODE KAMERA -->
+    <section id="cameraSection">
+      <div class="camera-wrapper">
+        <video id="video" autoplay playsinline muted></video>
+        <canvas id="overlayCanvas"></canvas>
+        <div class="hint-bar" id="hintText">Arahkan ke dokumen (latar belakang gelap lebih akurat)</div>
+      </div>
+
+      <div class="controls" style="margin-top: 12px;">
+        <button id="btnStartCam" class="btn-secondary">📷 Buka Kamera</button>
+        <button id="btnCapture" class="btn-primary" disabled>✨ Scan Dokumen</button>
+      </div>
+
+      <div class="controls" style="margin-top: 8px;">
+        <label for="fileInput" class="file-btn btn-secondary">🖼️ Atau Pilih Foto dari Galeri</label>
+        <input type="file" id="fileInput" accept="image/*" />
+      </div>
+    </section>
+
+    <!-- MODE HASIL SCAN -->
+    <section id="resultSection">
+      <div class="result-box">
+        <canvas id="resultCanvas"></canvas>
+      </div>
+
+      <div class="filter-group">
+        <button class="filter-btn active" data-filter="original">Asli</button>
+        <button class="filter-btn" data-filter="enhanced">Tajam</button>
+        <button class="filter-btn" data-filter="bw">Hitam Putih</button>
+      </div>
+
+      <div class="controls">
+        <button id="btnDownloadJpg" class="btn-success">⬇️ Simpan JPG</button>
+        <button id="btnDownloadPdf" class="btn-primary">📑 Simpan PDF</button>
+      </div>
+      <button id="btnRetake" class="btn-secondary">🔄 Scan Ulang</button>
+    </section>
+  </main>
+
+  <!-- Canvas tersembunyi untuk pemrosesan gambar -->
+  <canvas id="workCanvas" style="display:none;"></canvas>
+  <canvas id="rawCroppedCanvas" style="display:none;"></canvas>
+
+  <script>
+    let cvReady = false;
+    let stream = null;
+    let detectTimer = null;
+    let lastDetectedQuad = null; // 4 titik sudut dalam rasio 0..1
+
+    const video = document.getElementById('video');
+    const overlayCanvas = document.getElementById('overlayCanvas');
+    const overlayCtx = overlayCanvas.getContext('2d');
+    const workCanvas = document.getElementById('workCanvas');
+    const workCtx = workCanvas.getContext('2d', { willReadFrequently: true });
+    const rawCroppedCanvas = document.getElementById('rawCroppedCanvas');
+    const resultCanvas = document.getElementById('resultCanvas');
+
+    const statusBadge = document.getElementById('statusBadge');
+    const hintText = document.getElementById('hintText');
+    const btnStartCam = document.getElementById('btnStartCam');
+    const btnCapture = document.getElementById('btnCapture');
+    const fileInput = document.getElementById('fileInput');
+    const cameraSection = document.getElementById('cameraSection');
+    const resultSection = document.getElementById('resultSection');
+
+    // Dipanggil otomatis saat OpenCV.js selesai dimuat
+    function onOpenCvReady() {
+      cv['onRuntimeInitialized'] = () => {
+        cvReady = true;
+        statusBadge.textContent = 'Siap Dipakai';
+        statusBadge.classList.add('ready');
+        startCamera(); // Coba buka kamera otomatis
+      };
+    }
+
+    // 1. Buka Kamera Belakang
+    async function startCamera() {
+      try {
+        if (stream) stream.getTracks().forEach(t => t.stop());
+        stream = await navigator.mediaDevices.getUserMedia({
+          video: { facingMode: { ideal: 'environment' }, width: { ideal: 1920 }, height: { ideal: 1080 } },
+          audio: false
+        });
+        video.srcObject = stream;
+        video.onloadedmetadata = () => {
+          btnCapture.disabled = false;
+          startLiveDetection();
+        };
+      } catch (err) {
+        hintText.textContent = 'Kamera tidak tersedia / butuh HTTPS. Gunakan tombol Galeri.';
+        console.warn('Camera error:', err);
+      }
+    }
+
+    btnStartCam.addEventListener('click', startCamera);
+
+    // 2. Deteksi 4 Sudut Dokumen menggunakan OpenCV
+    function findDocumentQuad(canvasEl) {
+      let src = cv.imread(canvasEl);
+      let gray = new cv.Mat();
+      let blurred = new cv.Mat();
+      let edged = new cv.Mat();
+      let contours = new cv.MatVector();
+      let hierarchy = new cv.Mat();
+      let bestQuad = null;
+
+      try {
+        cv.cvtColor(src, gray, cv.COLOR_RGBA2GRAY);
+        cv.GaussianBlur(gray, blurred, new cv.Size(5, 5), 0);
+        cv.Canny(blurred, edged, 60, 180);
+
+        // Pertebal garis tepi agar tidak putus
+        let kernel = cv.Mat.ones(3, 3, cv.CV_8U);
+        cv.dilate(edged, edged, kernel);
+        kernel.delete();
+
+        cv.findContours(edged, contours, hierarchy, cv.RETR_LIST, cv.CHAIN_APPROX_SIMPLE);
+
+        let maxArea = (src.cols * src.rows) * 0.12; // Minimal 12% dari luas layar
+        for (let i = 0; i < contours.size(); i++) {
+          let cnt = contours.get(i);
+          let area = cv.contourArea(cnt);
+          if (area > maxArea) {
+            let peri = cv.arcLength(cnt, true);
+            let approx = new cv.Mat();
+            cv.approxPolyDP(cnt, approx, 0.02 * peri, true);
+            if (approx.rows === 4) {
+              maxArea = area;
+              let pts = [];
+              for (let j = 0; j < 4; j++) {
+                pts.push({
+                  x: approx.data32S[j * 2] / src.cols,
+                  y: approx.data32S[j * 2 + 1] / src.rows
+                });
+              }
+              bestQuad = orderPoints(pts);
+            }
+            approx.delete();
+          }
+          cnt.delete();
+        }
+      } finally {
+        src.delete(); gray.delete(); blurred.delete();
+        edged.delete(); contours.delete(); hierarchy.delete();
+      }
+      return bestQuad;
+    }
+
+    // Urutkan 4 titik: [Top-Left, Top-Right, Bottom-Right, Bottom-Left]
+    function orderPoints(pts) {
+      let sortedBySum = [...pts].sort((a, b) => (a.x + a.y) - (b.x + b.y));
+      let tl = sortedBySum[0];
+      let br = sortedBySum[3];
+      let remaining = [sortedBySum[1], sortedBySum[2]];
+      remaining.sort((a, b) => (a.y - a.x) - (b.y - b.x));
+      let tr = remaining[0];
+      let bl = remaining[1];
+      return [tl, tr, br, bl];
+    }
+
+    // 3. Loop Deteksi Real-time di Layar Kamera
+    function startLiveDetection() {
+      if (detectTimer) clearInterval(detectTimer);
+      detectTimer = setInterval(() => {
+        if (!cvReady || video.readyState !== 4 || cameraSection.style.display === 'none') return;
+
+        // Resize kecil (lebar 320px) agar ringan dan cepat di HP
+        const w = 320;
+        const h = Math.round((video.videoHeight / video.videoWidth) * w);
+        workCanvas.width = w;
+        workCanvas.height = h;
+        workCtx.drawImage(video, 0, 0, w, h);
+
+        lastDetectedQuad = findDocumentQuad(workCanvas);
+        drawOverlay(lastDetectedQuad);
+      }, 180);
+    }
+
+    function drawOverlay(quad) {
+      const rect = overlayCanvas.getBoundingClientRect();
+      overlayCanvas.width = rect.width;
+      overlayCanvas.height = rect.height;
+      overlayCtx.clearRect(0, 0, overlayCanvas.width, overlayCanvas.height);
+
+      if (!quad) {
+        hintText.textContent = 'Mencari pinggiran dokumen...';
+        return;
+      }
+
+      hintText.textContent = '✅ Dokumen terdeteksi! Tekan Scan';
+      overlayCtx.beginPath();
+      quad.forEach((p, idx) => {
+        const x = p.x * overlayCanvas.width;
+        const y = p.y * overlayCanvas.height;
+        if (idx === 0) overlayCtx.moveTo(x, y);
+        else overlayCtx.lineTo(x, y);
+      });
+      overlayCtx.closePath();
+      overlayCtx.lineWidth = 4;
+      overlayCtx.strokeStyle = '#10b981';
+      overlayCtx.fillStyle = 'rgba(16, 185, 129, 0.22)';
+      overlayCtx.fill();
+      overlayCtx.stroke();
+    }
+
+    // 4. Proses Crop & Luruskan Perspektif (Warp Perspective)
+    function processAndWarp(sourceCanvas, quad) {
+      if (!quad) {
+        // Jika sudut tidak terdeteksi, pakai seluruh gambar agar tetap bisa diproses
+        rawCroppedCanvas.width = sourceCanvas.width;
+        rawCroppedCanvas.height = sourceCanvas.height;
+        rawCroppedCanvas.getContext('2d').drawImage(sourceCanvas, 0, 0);
+        applyFilter('original');
+        showResultView();
+        return;
+      }
+
+      const W = sourceCanvas.width;
+      const H = sourceCanvas.height;
+      const [tl, tr, br, bl] = quad.map(p => ({ x: p.x * W, y: p.y * H }));
+
+      const dist = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
+      const maxWidth = Math.round(Math.max(dist(tl, tr), dist(bl, br)));
+      const maxHeight = Math.round(Math.max(dist(tl, bl), dist(tr, br)));
+
+      let src = cv.imread(sourceCanvas);
+      let dst = new cv.Mat();
+      let srcTri = cv.matFromArray(4, 1, cv.CV_32FC2, [tl.x, tl.y, tr.x, tr.y, br.x, br.y, bl.x, bl.y]);
+      let dstTri = cv.matFromArray(4, 1, cv.CV_32FC2, [0, 0, maxWidth, 0, maxWidth, maxHeight, 0, maxHeight]);
+      let M = cv.getPerspectiveTransform(srcTri, dstTri);
+
+      try {
+        cv.warpPerspective(src, dst, M, new cv.Size(maxWidth, maxHeight), cv.INTER_LINEAR, cv.BORDER_CONSTANT, new cv.Scalar());
+        cv.imshow(rawCroppedCanvas, dst);
+      } finally {
+        src.delete(); dst.delete(); srcTri.delete(); dstTri.delete(); M.delete();
+      }
+
+      applyFilter('original');
+      showResultView();
+    }
+
+    // Tombol Jepret Kamera
+    btnCapture.addEventListener('click', () => {
+      workCanvas.width = video.videoWidth;
+      workCanvas.height = video.videoHeight;
+      workCtx.drawImage(video, 0, 0);
+      const quad = lastDetectedQuad || findDocumentQuad(workCanvas);
+      processAndWarp(workCanvas, quad);
+    });
+
+    // Upload dari Galeri
+    fileInput.addEventListener('change', (e) => {
+      const file = e.target.files[0];
+      if (!file || !cvReady) return;
+      const img = new Image();
+      img.onload = () => {
+        // Batasi resolusi maksimal 1600px agar cepat diproses
+        const scale = Math.min(1, 1600 / Math.max(img.width, img.height));
+        workCanvas.width = Math.round(img.width * scale);
+        workCanvas.height = Math.round(img.height * scale);
+        workCtx.drawImage(img, 0, 0, workCanvas.width, workCanvas.height);
+
+        const quad = findDocumentQuad(workCanvas);
+        processAndWarp(workCanvas, quad);
+      };
+      img.src = URL.createObjectURL(file);
+    });
+
+    // 5. Filter Dokumen (Asli / Tajam / Hitam Putih)
+    function applyFilter(mode) {
+      let src = cv.imread(rawCroppedCanvas);
+      let dst = new cv.Mat();
+
+      try {
+        if (mode === 'original') {
+          src.copyTo(dst);
+        } else if (mode === 'enhanced') {
+          // Tingkatkan kontras & kecerahan khas hasil scan dokumen warna
+          src.convertTo(dst, -1, 1.25, 15);
+        } else if (mode === 'bw') {
+          let gray = new cv.Mat();
+          cv.cvtColor(src, gray, cv.COLOR_RGBA2GRAY);
+          cv.adaptiveThreshold(gray, dst, 255, cv.ADAPTIVE_THRESH_GAUSSIAN_C, cv.THRESH_BINARY, 21, 10);
+          gray.delete();
+        }
+        cv.imshow(resultCanvas, dst);
+      } finally {
+        src.delete(); dst.delete();
+      }
+    }
+
+    document.querySelectorAll('.filter-btn').forEach(btn => {
+      btn.addEventListener('click', () => {
+        document.querySelectorAll('.filter-btn').forEach(b => b.classList.remove('active'));
+        btn.classList.add('active');
+        applyFilter(btn.dataset.filter);
+      });
+    });
+
+    // 6. Export ke JPG & PDF
+    document.getElementById('btnDownloadJpg').addEventListener('click', () => {
+      const link = document.createElement('a');
+      link.download = `scan-dokumen-${Date.now()}.jpg`;
+      link.href = resultCanvas.toDataURL('image/jpeg', 0.92);
+      link.click();
+    });
+
+    document.getElementById('btnDownloadPdf').addEventListener('click', () => {
+      const { jsPDF } = window.jspdf;
+      const isLandscape = resultCanvas.width > resultCanvas.height;
+      const pdf = new jsPDF({
+        orientation: isLandscape ? 'landscape' : 'portrait',
+        unit: 'mm',
+        format: 'a4'
+      });
+
+      const pageW = pdf.internal.pageSize.getWidth();
+      const pageH = pdf.internal.pageSize.getHeight();
+      const margin = 8;
+      const maxW = pageW - margin * 2;
+      const maxH = pageH - margin * 2;
+
+      const ratio = Math.min(maxW / resultCanvas.width, maxH / resultCanvas.height);
+      const imgW = resultCanvas.width * ratio;
+      const imgH = resultCanvas.height * ratio;
+      const x = (pageW - imgW) / 2;
+      const y = (pageH - imgH) / 2;
+
+      const imgData = resultCanvas.toDataURL('image/jpeg', 0.92);
+      pdf.addImage(imgData, 'JPEG', x, y, imgW, imgH);
+      pdf.save(`scan-dokumen-${Date.now()}.pdf`);
+    });
+
+    // Navigasi Tampilan
+    function showResultView() {
+      cameraSection.style.display = 'none';
+      resultSection.style.display = 'flex';
+    }
+
+    document.getElementById('btnRetake').addEventListener('click', () => {
+      resultSection.style.display = 'none';
+      cameraSection.style.display = 'block';
+      document.querySelectorAll('.filter-btn').forEach(b => b.classList.remove('active'));
+      document.querySelector('[data-filter="original"]').classList.add('active');
+    });
+  </script>
+
+  <!-- Muat OpenCV.js secara async -->
+  <script async src="https://docs.opencv.org/4.8.0/opencv.js" onload="onOpenCvReady()"></script>
+</body>
+</html>
